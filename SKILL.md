@@ -1,6 +1,6 @@
 ---
 name: provider-imagegen
-description: Generate images through the current OpenAI-compatible third-party provider configured in Codex by reading CODEX_HOME auth.json and config.toml, then calling /v1/images/generations with curl. Use when the user asks for API fallback image generation, provider-based image generation, or explicitly says not to use local Pillow compositing.
+description: Generate images through the current OpenAI-compatible third-party provider configured in Codex by reading CODEX_HOME auth.json and config.toml, then streaming /v1/images/generations with curl. Use when the user asks for API fallback image generation, provider-based image generation, streaming image generation, or explicitly says not to use local Pillow compositing.
 ---
 
 # Provider Image Generation
@@ -9,7 +9,7 @@ description: Generate images through the current OpenAI-compatible third-party p
 
 Use this skill to generate raster images through the user's configured third-party OpenAI-compatible provider.
 
-This workflow is intentionally not a local image compositor. It must not use Pillow, canvas, or HTML/SVG assembly to fake a generated image. It only decodes the provider response from `data[0].b64_json` and writes the resulting image file.
+This workflow is intentionally not a local image compositor. It must not use Pillow, canvas, or HTML/SVG assembly to fake a generated image. It only decodes image base64 returned by the provider and writes the resulting image file.
 
 ## Required inputs
 
@@ -29,18 +29,21 @@ Never print, log, or commit the API key.
 4. Build the image endpoint:
    - If `base_url` ends with `/v1`, use `<base_url>/images/generations`.
    - Otherwise use `<base_url>/v1/images/generations`.
-5. Request the endpoint with `curl`:
+5. Request the endpoint with `curl` in streaming mode:
    - `Authorization: Bearer $OPENAI_API_KEY`
    - `Content-Type: application/json`
-6. Send an OpenAI Images-compatible JSON body, for example:
+   - `Accept: text/event-stream`
+6. Send an OpenAI Images-compatible JSON body with streaming enabled, for example:
    - `model`: `gpt-image-2`
    - `prompt`: user prompt
    - `size`: `1024x1536`
    - `quality`: `high`
    - `output_format`: `png`
    - `n`: `1`
-7. Save the raw JSON response under `work/` for debugging.
-8. Decode `data[0].b64_json` and write the image to `outputs/`.
+   - `stream`: `true`
+   - `partial_images`: `2`
+7. Save the raw SSE stream under `work/` for debugging.
+8. Decode `image_generation.partial_image` events into `*-partial-N.png` and decode `image_generation.completed` into the final output path.
 9. Verify the file type and dimensions with `file` or another metadata-only tool.
 
 ## Recommended command
@@ -52,6 +55,10 @@ python scripts/generate_image.py \
   --size 1024x1536 \
   --quality high
 ```
+
+Streaming is the default. Use `--partial-images 0..3` to control preview frames.
+
+Use `--sync` only as a fallback for providers that do not support image streaming.
 
 ## Prompt guidance
 
@@ -78,5 +85,5 @@ For text-heavy images, keep in-image text short and specify verbatim text clearl
 
 - If the provider returns 401 or 403, verify the `auth.json` key and whether the configured provider allows image generation.
 - If the request hangs, use a longer timeout, for example `--timeout 300`.
-- If `data[0].b64_json` is missing, do not invent an image. Inspect the saved response JSON and report the provider's error.
+- If streaming ends without `image_generation.completed`, do not invent an image. Inspect the saved `.sse` stream and report the provider's error.
 - If the provider returns only a URL, download it only if the user accepts that provider behavior; the default expected contract is `b64_json`.

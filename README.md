@@ -13,7 +13,7 @@ It then calls:
 <base_url>/v1/images/generations
 ```
 
-with `curl`, decodes `data[0].b64_json`, and writes the image to `outputs/`.
+with `curl` in streaming mode, decodes streamed image events, and writes the image to `outputs/`.
 
 It does not use local Pillow compositing or OpenAI SDK fallback behavior.
 
@@ -42,6 +42,17 @@ python scripts/generate_image.py \
   --force
 ```
 
+Streaming is the default. The request includes:
+
+```json
+{
+  "stream": true,
+  "partial_images": 2
+}
+```
+
+The script saves preview frames as `*-partial-N.png` and the final completed image at the `--out` path.
+
 Dry-run without calling the provider:
 
 ```bash
@@ -49,6 +60,15 @@ python scripts/generate_image.py \
   --prompt-file work/prompt.txt \
   --out outputs/pandanotes-poster.png \
   --dry-run
+```
+
+Synchronous fallback for providers that do not support streaming:
+
+```bash
+python scripts/generate_image.py \
+  --prompt-file work/prompt.txt \
+  --out outputs/pandanotes-poster.png \
+  --sync
 ```
 
 ## Files
