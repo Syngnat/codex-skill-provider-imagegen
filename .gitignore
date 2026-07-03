@@ -1,0 +1,7 @@
+work/
+outputs/
+__pycache__/
+*.pyc
+*.response.json
+auth.json
+config.local.toml
