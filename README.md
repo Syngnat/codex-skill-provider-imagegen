@@ -2,6 +2,9 @@
 
 This repository contains a reusable Codex Skill for image generation through the currently configured OpenAI-compatible third-party provider.
 
+Atlas Cloud is also available as an explicit optional provider. The default
+Codex-configured provider behavior is unchanged.
+
 It reads:
 
 - `${CODEX_HOME:-$HOME/.codex}/auth.json` for `OPENAI_API_KEY`
@@ -71,6 +74,27 @@ python scripts/generate_image.py \
   --sync
 ```
 
+### Atlas Cloud
+
+Set an Atlas Cloud API key and select the provider explicitly:
+
+```bash
+export ATLASCLOUD_API_KEY="your-api-key"
+
+python scripts/generate_image.py \
+  --provider atlascloud \
+  --prompt-file work/prompt.txt \
+  --out outputs/pandanotes-poster.png \
+  --size 1024x1536 \
+  --quality high
+```
+
+Atlas Cloud mode submits `openai/gpt-image-2/text-to-image` to the asynchronous
+Image Generation API, polls the returned prediction with bounded backoff, and
+downloads the first completed output. Override the model with `--model` after
+checking its current input schema in the [Atlas Cloud model catalog](https://www.atlascloud.ai/models).
+The script reads only `ATLASCLOUD_API_KEY`; the key is never printed.
+
 ## Files
 
 - `SKILL.md`: Codex Skill instructions.
@@ -78,4 +102,4 @@ python scripts/generate_image.py \
 
 ## Security
 
-The script never prints the API key. Do not commit `auth.json`, raw response files containing base64 payloads, or generated private assets unless intended.
+The script never prints API keys. Do not commit `auth.json`, raw response files containing base64 payloads, or generated private assets unless intended.
