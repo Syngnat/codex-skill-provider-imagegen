@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from typing import Any, Dict, Optional, Tuple
 
 
@@ -61,6 +62,13 @@ def read_api_key(auth_json: Path) -> str:
     return key.strip()
 
 
+def read_env_api_key(name: str) -> str:
+    key = os.environ.get(name, "").strip()
+    if not key:
+        die(f"{name} is not set.")
+    return key
+
+
 def parse_active_provider(config_toml: Path) -> Tuple[str, str]:
     if not config_toml.exists():
         die(f"config.toml not found: {config_toml}")
@@ -89,6 +97,13 @@ def build_endpoint(base_url: str) -> str:
     if base.endswith("/v1"):
         return f"{base}/images/generations"
     return f"{base}/v1/images/generations"
+
+
+def build_atlas_endpoints(base_url: str, prediction_id: Optional[str] = None) -> str:
+    base = base_url.rstrip("/")
+    if prediction_id is None:
+        return f"{base}/model/generateImage"
+    return f"{base}/model/prediction/{prediction_id}"
 
 
 def response_path_for(out_path: Path, explicit: Optional[str], *, stream: bool) -> Path:
@@ -175,6 +190,129 @@ def call_provider_sync(
             preview = response_out.read_text(encoding="utf-8", errors="replace")[:800]
         die(f"provider returned HTTP {status} after {elapsed}s. Response: {preview}")
     print(f"Provider returned HTTP {status} in {elapsed}s. Response saved to {response_out}")
+
+
+def call_json_api(
+    *,
+    url: str,
+    api_key: str,
+    response_out: Path,
+    timeout: int,
+    payload: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    if not shutil.which("curl"):
+        die("curl is required but was not found.")
+
+    response_out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "curl",
+        "-sS",
+        "--max-time",
+        str(timeout),
+        "-w",
+        "\nHTTP_STATUS=%{http_code}\n",
+        "-o",
+        str(response_out),
+        url,
+        "-H",
+        f"Authorization: Bearer {api_key}",
+        "-H",
+        "Content-Type: application/json",
+    ]
+    body: Optional[bytes] = None
+    if payload is not None:
+        cmd.extend(["--data-binary", "@-"])
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    result = subprocess.run(cmd, input=body, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.stderr:
+        print(result.stderr.decode("utf-8", errors="replace"), file=sys.stderr, end="")
+    status_match = re.search(
+        r"HTTP_STATUS=(\d+)", result.stdout.decode("utf-8", errors="replace")
+    )
+    status = int(status_match.group(1)) if status_match else 0
+    if result.returncode != 0:
+        die(f"curl failed with exit code {result.returncode}. Response saved to {response_out}")
+    if status < 200 or status >= 300:
+        preview = response_out.read_text(encoding="utf-8", errors="replace")[:800]
+        die(f"provider returned HTTP {status}. Response: {preview}")
+    try:
+        return json.loads(response_out.read_text(encoding="utf-8"))
+    except Exception as exc:
+        die(f"Failed to parse provider response: {exc}")
+
+
+def atlas_response_data(response: Dict[str, Any]) -> Dict[str, Any]:
+    data = response.get("data", response)
+    if not isinstance(data, dict):
+        die("Atlas Cloud response data is not an object.")
+    return data
+
+
+def download_output(url: str, out_path: Path, timeout: int, force: bool) -> None:
+    if out_path.exists() and not force:
+        die(f"Output already exists: {out_path} (use --force to overwrite).")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(
+        ["curl", "-fsSL", "--max-time", str(timeout), "-o", str(out_path), url],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if result.returncode != 0:
+        out_path.unlink(missing_ok=True)
+        message = result.stderr.decode("utf-8", errors="replace").strip()
+        die(f"Failed to download Atlas Cloud output: {message}")
+    print(f"Wrote {out_path}")
+
+
+def call_atlas_cloud(
+    *,
+    base_url: str,
+    api_key: str,
+    payload: Dict[str, Any],
+    response_out: Path,
+    out_path: Path,
+    timeout: int,
+    poll_interval: float,
+    max_polls: int,
+    force: bool,
+) -> None:
+    submit = call_json_api(
+        url=build_atlas_endpoints(base_url),
+        api_key=api_key,
+        response_out=response_out,
+        timeout=timeout,
+        payload=payload,
+    )
+    submit_data = atlas_response_data(submit)
+    prediction_id = submit_data.get("id")
+    if not isinstance(prediction_id, str) or not prediction_id:
+        die("Atlas Cloud submission did not return data.id.")
+    print(f"Atlas Cloud prediction: {prediction_id}")
+
+    result_out = response_out.with_name(f"{response_out.stem}-result.json")
+    for attempt in range(max_polls):
+        if attempt:
+            time.sleep(min(poll_interval * (1.5 ** (attempt - 1)), 10.0))
+        result = call_json_api(
+            url=build_atlas_endpoints(base_url, prediction_id),
+            api_key=api_key,
+            response_out=result_out,
+            timeout=timeout,
+        )
+        data = atlas_response_data(result)
+        status = str(data.get("status", "")).lower()
+        if status in {"completed", "succeeded"}:
+            outputs = data.get("outputs")
+            if not isinstance(outputs, list) or not outputs or not isinstance(outputs[0], str):
+                die("Atlas Cloud completed without an output URL.")
+            download_output(outputs[0], out_path, timeout, force)
+            print(f"Atlas Cloud completed after {attempt + 1} poll(s).")
+            return
+        if status in {"failed", "canceled", "cancelled"}:
+            die(f"Atlas Cloud prediction ended with status {status}. See {result_out}")
+
+    die(f"Atlas Cloud prediction did not complete after {max_polls} polls. See {result_out}")
 
 
 def flush_sse_event(
@@ -363,7 +501,13 @@ def main() -> int:
     parser.add_argument("--prompt")
     parser.add_argument("--prompt-file")
     parser.add_argument("--out", default="outputs/generated-image.png")
-    parser.add_argument("--model", default="gpt-image-2")
+    parser.add_argument(
+        "--provider",
+        choices=("codex", "atlascloud"),
+        default="codex",
+        help="Use the Codex-configured provider (default) or Atlas Cloud.",
+    )
+    parser.add_argument("--model")
     parser.add_argument("--size", default="1024x1536")
     parser.add_argument("--quality", default="high")
     parser.add_argument("--output-format", default="png")
@@ -377,38 +521,56 @@ def main() -> int:
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="Print request metadata without calling curl.")
     parser.add_argument("--sync", action="store_true", help="Use the old synchronous request mode.")
+    parser.add_argument("--poll-interval", type=float, default=3.0)
+    parser.add_argument("--max-polls", type=int, default=100)
     args = parser.parse_args()
 
     prompt = read_prompt(args.prompt, args.prompt_file)
     out_path = Path(args.out)
-    stream = not args.sync
+    stream = not args.sync and args.provider == "codex"
     if args.partial_images < 0 or args.partial_images > 3:
         die("--partial-images must be between 0 and 3.")
     response_out = response_path_for(out_path, args.response_out, stream=stream)
-    api_key = read_api_key(Path(args.auth_json))
+    if args.poll_interval <= 0 or args.max_polls <= 0:
+        die("--poll-interval and --max-polls must be greater than zero.")
 
-    if args.base_url:
-        provider = "override"
-        base_url = args.base_url
+    if args.provider == "atlascloud":
+        if args.n != 1:
+            die("Atlas Cloud mode currently supports --n 1 only.")
+        provider = "atlascloud"
+        api_key = read_env_api_key("ATLASCLOUD_API_KEY")
+        base_url = args.base_url or os.environ.get(
+            "ATLASCLOUD_BASE_URL", "https://api.atlascloud.ai/api/v1"
+        )
+        endpoint = build_atlas_endpoints(base_url)
+        model = args.model or "openai/gpt-image-2/text-to-image"
     else:
-        provider, base_url = parse_active_provider(Path(args.config))
-    endpoint = build_endpoint(base_url)
+        api_key = read_api_key(Path(args.auth_json))
+        if args.base_url:
+            provider = "override"
+            base_url = args.base_url
+        else:
+            provider, base_url = parse_active_provider(Path(args.config))
+        endpoint = build_endpoint(base_url)
+        model = args.model or "gpt-image-2"
 
     payload = {
-        "model": args.model,
+        "model": model,
         "prompt": prompt,
         "size": args.size,
         "quality": args.quality,
         "output_format": args.output_format,
-        "n": args.n,
     }
-    if stream:
-        payload["stream"] = True
-        payload["partial_images"] = args.partial_images
+    if args.provider == "codex":
+        payload["n"] = args.n
+        if stream:
+            payload["stream"] = True
+            payload["partial_images"] = args.partial_images
 
     print(f"Using provider: {provider}")
     print(f"Request URL: {endpoint}")
-    print(f"Mode: {'stream' if stream else 'sync'}")
+    mode = "async" if args.provider == "atlascloud" else ("stream" if stream else "sync")
+    print(f"Mode: {mode}")
     if args.dry_run:
         dry_payload = dict(payload)
         dry_payload["prompt"] = f"<prompt len={len(prompt)}>"
@@ -416,7 +578,19 @@ def main() -> int:
         print(f"Response path: {response_out}")
         print(f"Output path: {out_path}")
         return 0
-    if stream:
+    if args.provider == "atlascloud":
+        call_atlas_cloud(
+            base_url=base_url,
+            api_key=api_key,
+            payload=payload,
+            response_out=response_out,
+            out_path=out_path,
+            timeout=args.timeout,
+            poll_interval=args.poll_interval,
+            max_polls=args.max_polls,
+            force=args.force,
+        )
+    elif stream:
         call_provider_stream(
             endpoint=endpoint,
             api_key=api_key,
